@@ -3,6 +3,10 @@
 # monitoring key), keep the latest report for the shell, and record it in the long-term
 # history database (~/.local/share/sentinel-server/history.db).
 #
+# The server is the SimpleGo VPS (report_version 2: relays, Tor instances, failed SSH
+# logins of the last hour). Fields a report does not carry are stored as NULL, never as
+# a default, so the app can show them as "not reported".
+#
 # The report travels over a kept-open SSH connection (sentinel-server-link.service), so a
 # poll takes about a second. Separately, every 10 minutes, `sentinel-server-poll --fresh`
 # (sentinel-server-fresh.timer) measures a completely new connection through Tor and adds
@@ -40,7 +44,10 @@ CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT);
 """
 # Columns added after the first release; added to existing databases on start.
-MIGRATIONS = [("samples", "fresh_ms", "INTEGER"), ("samples", "fresh_ok", "INTEGER"), ("hourly", "fresh_avg", "REAL")]
+MIGRATIONS = [("samples", "fresh_ms", "INTEGER"), ("samples", "fresh_ok", "INTEGER"), ("hourly", "fresh_avg", "REAL"),
+              ("samples", "relays_total", "INTEGER"), ("samples", "relays_running", "INTEGER"),
+              ("samples", "ssh_failed_1h", "INTEGER"),
+              ("hourly", "relays_running_min", "INTEGER"), ("hourly", "ssh_failed_1h_max", "INTEGER")]
 LEVEL_RANK = {"ok": 0, "warn": 1, "fail": 2, "unreachable": 3}
 
 
@@ -176,13 +183,15 @@ def rollup(db, now):
     db.execute("""
       INSERT OR REPLACE INTO hourly (hour, polls, ok_polls, latency_avg, latency_max, worst_level,
         load_avg, mem_avail_min, disk_max, intro_web_min, intro_ssh_min, out_drops_max,
-        ssh_failed_max, guard_warn_max, vg_warn_max, updates_max, security_max, fresh_avg)
+        ssh_failed_max, guard_warn_max, vg_warn_max, updates_max, security_max, fresh_avg,
+        relays_running_min, ssh_failed_1h_max)
       SELECT ts / 3600 * 3600, COUNT(*), SUM(ok), AVG(latency_ms), MAX(latency_ms),
         CASE MAX(CASE level WHEN 'fail' THEN 2 WHEN 'warn' THEN 1 WHEN 'ok' THEN 0 ELSE 3 END)
           WHEN 0 THEN 'ok' WHEN 1 THEN 'warn' WHEN 2 THEN 'fail' ELSE 'unreachable' END,
         AVG(load1), MIN(mem_avail_mb), MAX(disk_used_pct), MIN(intro_web), MIN(intro_ssh),
         MAX(out_drops_24h), MAX(ssh_failed_24h), MAX(guard_warn_24h), MAX(vg_warn_24h),
-        MAX(updates_pending), MAX(security_pending), AVG(fresh_ms)
+        MAX(updates_pending), MAX(security_pending), AVG(fresh_ms),
+        MIN(relays_running), MAX(ssh_failed_1h)
       FROM samples WHERE ts < ? GROUP BY ts / 3600""", (cutoff,))
     db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
     state_set(db, "last_rollup", now)
@@ -256,13 +265,20 @@ def main():
                 b(g(rep, "tor", "services", "web", "descriptor")), b(g(rep, "tor", "services", "ssh", "descriptor")),
                 g(rep, "tor", "services", "web", "intro_circuits"), g(rep, "tor", "services", "ssh", "intro_circuits"),
                 g(rep, "tor", "guard_warnings_24h"), b(sv.get("vanguards_installed")),
-                int(sv.get("vanguards") == "active"), g(rep, "vanguards_warnings_24h"),
+                None if "vanguards" not in sv else int(sv.get("vanguards") == "active"),
+                g(rep, "vanguards_warnings_24h"),
                 b(g(rep, "firewall", "output_policy_drop")), b(g(rep, "firewall", "matches_baseline")),
                 g(rep, "firewall", "out_drops_24h"),
                 g(rep, "ssh", "accepted_24h"), g(rep, "ssh", "failed_24h"),
                 g(rep, "updates", "pending"), g(rep, "updates", "security_pending"), b(g(rep, "updates", "reboot_required")),
                 g(rep, "web", "http"), b(rep.get("time_synced")),
                 json.dumps(rep.get("issues", [])), fresh_ms, fresh_ok))
+            rel = rep.get("relays")
+            rel = rel if isinstance(rel, list) else None
+            db.execute("UPDATE samples SET relays_total = ?, relays_running = ?, ssh_failed_1h = ? WHERE ts = ?", (
+                None if rel is None else len(rel),
+                None if rel is None else sum(1 for r in rel if isinstance(r, dict) and r.get("state") == "running"),
+                g(rep, "ssh", "failed_1h"), now))
         derive_events(db, now, rep)
         rollup(db, now)
     db.close()

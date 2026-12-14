@@ -2,7 +2,11 @@
 # SENTINEL X: read access to the server monitoring data for the shell and the server app.
 # Plain tab-separated output, so the GTK programs need no extra libraries.
 #
-#   now                 current status, one "key<TAB>value" per line, then "issue<TAB>level<TAB>text"
+#   now                 current status, one "key<TAB>value" per line for every value the report
+#                       carries (a missing key means "not reported"), then
+#                       "relay<TAB>name<TAB>state<TAB>version<TAB>ports<TAB>restarts<TAB>health",
+#                       "service<TAB>unit<TAB>state", "not_reported<TAB>field,field,..." and
+#                       "issue<TAB>level<TAB>text"
 #   series METRIC HOURS up to 240 points "ts<TAB>value" (bucket averages; availability in %)
 #   summary HOURS       availability %, median latency (kept-open link and new connection),
 #                       polls, events in that window
@@ -26,6 +30,8 @@ METRICS = {  # name: (expression on samples, expression on hourly)
     "guard_warn_24h": ("MAX(guard_warn_24h)", "MAX(guard_warn_max)"),
     "vg_warn_24h": ("MAX(vg_warn_24h)", "MAX(vg_warn_max)"),
     "updates_pending": ("MAX(updates_pending)", "MAX(updates_max)"),
+    "relays_running": ("MIN(relays_running)", "MIN(relays_running_min)"),
+    "ssh_failed_1h": ("MAX(ssh_failed_1h)", "MAX(ssh_failed_1h_max)"),
     "security_pending": ("MAX(security_pending)", "MAX(security_max)"),
 }
 
@@ -57,28 +63,50 @@ def cmd_now():
     out("age_s", age)
     if rep is None:
         return
-    sv = rep.get("services", {})
-    t = rep.get("tor", {})
-    for k, v in (
-        ("uptime_s", rep.get("uptime_s")), ("load1", rep.get("load1")),
+    sv = rep.get("services") or {}
+    t = rep.get("tor") or {}
+    fw = rep.get("firewall")
+    up = rep.get("updates") or {}
+    ssh = rep.get("ssh") or {}
+    tsv = t.get("services") or {}
+    vals = [
+        ("host_kind", rep.get("host_kind")),
+        ("uptime_s", rep.get("uptime_s")), ("load1", rep.get("load1")), ("cpus", rep.get("cpus")),
         ("mem_total_mb", rep.get("mem_total_mb")), ("mem_avail_mb", rep.get("mem_avail_mb")),
         ("disk_used_pct", rep.get("disk_used_pct")), ("tor_version", t.get("version")),
         ("bootstrap", t.get("bootstrap")),
-        ("intro_web", t.get("services", {}).get("web", {}).get("intro_circuits")),
-        ("intro_ssh", t.get("services", {}).get("ssh", {}).get("intro_circuits")),
-        ("vanguards", sv.get("vanguards") if sv.get("vanguards_installed") else "not installed"),
-        ("firewall", "active" if rep.get("firewall", {}).get("output_policy_drop") else "OFF"),
-        ("firewall_baseline", "unchanged" if rep.get("firewall", {}).get("matches_baseline") else "CHANGED"),
-        ("out_drops_24h", rep.get("firewall", {}).get("out_drops_24h")),
-        ("ssh_failed_24h", rep.get("ssh", {}).get("failed_24h")),
-        ("updates_pending", rep.get("updates", {}).get("pending")),
-        ("security_pending", rep.get("updates", {}).get("security_pending")),
-        ("reboot_required", rep.get("updates", {}).get("reboot_required")),
-        ("time_synced", rep.get("time_synced")), ("web_http", rep.get("web", {}).get("http")),
-    ):
-        out(k, v)
-    for u in ("tor@default", "nginx", "nftables", "ssh", "unattended-upgrades"):
-        out("service", u, sv.get(u))
+        ("intro_web", (tsv.get("web") or {}).get("intro_circuits")),
+        ("intro_ssh", (tsv.get("ssh") or {}).get("intro_circuits")),
+        ("out_drops_24h", (fw or {}).get("out_drops_24h")),
+        ("ssh_failed_24h", ssh.get("failed_24h")),
+        ("ssh_failed_1h", ssh.get("failed_1h")),
+        ("ssh_invalid_user_1h", ssh.get("invalid_user_1h")),
+        ("updates_pending", up.get("pending")),
+        ("security_pending", up.get("security_pending")),
+        ("reboot_required", up.get("reboot_required")),
+        ("time_synced", rep.get("time_synced")), ("web_http", (rep.get("web") or {}).get("http")),
+    ]
+    # Only what the server reported: no "OFF" or "CHANGED" for a firewall it does not describe.
+    if "vanguards" in sv or "vanguards_installed" in sv:
+        vals.append(("vanguards", sv.get("vanguards") if sv.get("vanguards_installed") else "not installed"))
+    if isinstance(fw, dict) and "output_policy_drop" in fw:
+        vals.append(("firewall", "active" if fw.get("output_policy_drop") else "OFF"))
+    if isinstance(fw, dict) and "matches_baseline" in fw:
+        vals.append(("firewall_baseline", "unchanged" if fw.get("matches_baseline") else "CHANGED"))
+    for k, v in vals:
+        if v is not None:
+            out(k, v)
+    for r in rep.get("relays") or []:
+        if not isinstance(r, dict):
+            continue
+        ports = ", ".join(f'{p.get("port")} {"public" if p.get("scope") == "all" else "local"}'
+                          for p in r.get("ports") or [] if isinstance(p, dict))
+        out("relay", r.get("name"), r.get("state"), r.get("version"), ports, r.get("restarts"), r.get("health"))
+    for u, st in sv.items():
+        if isinstance(st, str) and u != "vanguards":
+            out("service", u, st)
+    if rep.get("not_reported"):
+        out("not_reported", ",".join(str(x) for x in rep["not_reported"]))
     for i in rep.get("issues", []):
         out("issue", i.get("level"), i.get("text"))
 
