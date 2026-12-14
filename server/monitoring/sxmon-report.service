@@ -1,0 +1,14 @@
+[Unit]
+Description=SimpleGo: status report for the admin laptop's monitoring (read by sxmon)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/sxmon-report-gen
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=150
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=read-only

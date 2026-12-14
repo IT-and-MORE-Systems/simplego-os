@@ -1,0 +1,4 @@
+#!/bin/sh
+# SimpleGo Master 08: login shell and forced command of the monitoring user sxmon.
+# Prints the status report and exits; every argument (a client's command) is ignored.
+exec /bin/cat /var/lib/sxmon-report/report.json

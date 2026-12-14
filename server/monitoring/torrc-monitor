@@ -1,0 +1,7 @@
+# SimpleGo Master 08: onion SSH for the admin laptop's monitoring (user sxmon only).
+# Port 22 of the onion goes to the local sshd; client authorization required.
+SocksPort 0
+HiddenServiceDir /var/lib/tor-instances/monitor/ssh/
+HiddenServicePort 22 127.0.0.1:22
+HiddenServiceEnableIntroDoSDefense 1
+HiddenServicePoWDefensesEnabled 1

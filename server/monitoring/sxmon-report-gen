@@ -1,0 +1,230 @@
+#!/usr/bin/python3
+# SimpleGo VPS: status report for the admin laptop's monitoring (user sxmon, onion SSH).
+#
+# Runs as root once a minute (sxmon-report.timer) and writes one JSON line to
+# /var/lib/sxmon-report/report.json (root:sxmon 0640), replaced atomically. The sxmon
+# user's forced command only prints that file. The report holds counts and states only:
+# no addresses, no user names, nothing from other projects on this server.
+#
+# Shape: the old onion server's report where a field means the same (level, uptime_s,
+# load1, mem_*, disk_used_pct, time_synced, ssh, updates, services, issues), plus
+# "relays" and "tor.instances". "not_reported" names the old fields this server cannot
+# deliver; the laptop shows those as "not reported".
+import grp, json, os, subprocess, time
+
+OUT_DIR = os.environ.get("SXMON_REPORT_DIR", "/var/lib/sxmon-report")
+OUT = os.path.join(OUT_DIR, "report.json")
+UPD_CACHE = os.path.join(OUT_DIR, "updates-cache.json")  # root only, 0600
+UPD_MAX_AGE = 1800
+RELAYS = ("smp-server", "xftp-server")
+TOR_UNITS = ("tor@default", "tor@simplex", "tor@monitor")
+SERVICES = ("nginx", "docker", "postgresql", "fail2ban", "ssh", "unattended-upgrades")
+NOT_REPORTED = [
+    "firewall",                # the old server's own nftables layout (only Tor out); not this server's design
+    "web",                     # the old server's onion website
+    "tor.bootstrap",           # no Tor control port on this server
+    "tor.services",            # introduction circuits per onion service (control port)
+    "tor.guard_warnings_24h",
+    "services.vanguards",      # vanguards add-on not installed; Tor has vanguards-lite built in
+    "vanguards_warnings_24h",
+    "ssh.accepted_24h",        # only failed logins are counted here
+    "ssh.failed_24h",          # replaced by ssh.failed_1h (public SSH port, constant background noise)
+]
+
+
+def run(*cmd, timeout=20):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout
+    except Exception:
+        return None, ""
+
+
+def unit_state(u):
+    _, out = run("systemctl", "is-active", u)
+    return out.strip() or "unknown"
+
+
+def meminfo():
+    m = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, v = line.split(":", 1)
+            m[k] = int(v.split()[0])
+    return m["MemTotal"] // 1024, m["MemAvailable"] // 1024
+
+
+def disk_pct(path="/"):
+    s = os.statvfs(path)
+    total = s.f_blocks * s.f_frsize
+    avail = s.f_bavail * s.f_frsize
+    used = total - s.f_bfree * s.f_frsize
+    return round(used * 100.0 / (used + avail), 1) if used + avail else None
+
+
+def updates():
+    """Pending upgrades from apt's simulation, cached for 30 minutes (it takes a second)."""
+    try:
+        c = json.load(open(UPD_CACHE))
+        if time.time() - c["ts"] < UPD_MAX_AGE:
+            return c["pending"], c["security_pending"]
+    except Exception:
+        pass
+    rc, out = run("apt-get", "-s", "-o", "Debug::NoLocking=1", "-o", "APT::Get::Show-User-Simulation-Note=false",
+                  "dist-upgrade", timeout=120)
+    if rc != 0:
+        return None, None
+    inst = [l for l in out.splitlines() if l.startswith("Inst ")]
+    sec = [l for l in inst if "-security" in l]
+    tmp = UPD_CACHE + ".tmp"
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump({"ts": int(time.time()), "pending": len(inst), "security_pending": len(sec)}, f)
+    os.replace(tmp, UPD_CACHE)
+    return len(inst), len(sec)
+
+
+def ssh_failed_1h():
+    """Failed SSH authentications in the last hour, counts only."""
+    rc, out = run("journalctl", "-q", "-o", "cat", "-u", "ssh.service", "--since", "-1h", timeout=30)
+    if rc is None:
+        return None, None
+    failed = invalid = 0
+    for l in out.splitlines():
+        if l.startswith("Failed ") and " for " in l:
+            failed += 1
+        elif l.startswith("Invalid user "):
+            invalid += 1
+    return failed, invalid
+
+
+def relays():
+    rc, out = run("docker", "inspect", *RELAYS, timeout=20)
+    try:
+        info = {c["Name"].lstrip("/"): c for c in json.loads(out)}
+    except Exception:
+        info = {}
+    res = []
+    for name in RELAYS:
+        c = info.get(name)
+        if c is None:
+            res.append({"name": name, "state": "missing"})
+            continue
+        image = c.get("Config", {}).get("Image", "")
+        labels = c.get("Config", {}).get("Labels") or {}
+        version = labels.get("org.opencontainers.image.version") or (image.rsplit(":", 1)[1].split("@")[0] if ":" in image.split("/")[-1] else None)
+        ports = []
+        for cport, binds in sorted((c.get("NetworkSettings", {}).get("Ports") or {}).items()):
+            for b in binds or []:
+                hip = b.get("HostIp", "")
+                scope = "local" if hip in ("127.0.0.1", "::1") else "all"
+                p = {"port": int(b.get("HostPort", 0)), "to": cport, "scope": scope}
+                if p not in ports:
+                    ports.append(p)
+        st = c.get("State", {})
+        res.append({
+            "name": name,
+            "state": st.get("Status", "unknown"),
+            "health": (st.get("Health") or {}).get("Status"),
+            "version": version,
+            "restarts": c.get("RestartCount"),
+            "started_at": st.get("StartedAt", "")[:19] + "Z" if st.get("StartedAt") else None,
+            "ports": ports,
+        })
+    return res
+
+
+def main():
+    now = int(time.time())
+    issues = []
+
+    def issue(level, text):
+        issues.append({"level": level, "text": text})
+
+    with open("/proc/uptime") as f:
+        uptime_s = int(float(f.read().split()[0]))
+    load1 = round(os.getloadavg()[0], 2)
+    ncpu = os.cpu_count() or 1
+    mem_total, mem_avail = meminfo()
+    disk = disk_pct("/")
+    _, ts = run("timedatectl", "show", "-p", "NTPSynchronized", "--value")
+    time_synced = ts.strip() == "yes"
+    _, tv = run("tor", "--version")
+    tor_version = tv.split()[2].rstrip(".") if tv.startswith("Tor version") else None
+
+    tor_inst = {u: unit_state(u) for u in TOR_UNITS}
+    services = {u: unit_state(u) for u in SERVICES}
+    services.update(tor_inst)
+    rel = relays()
+    pending, sec = updates()
+    reboot = os.path.exists("/run/reboot-required")
+    failed_1h, invalid_1h = ssh_failed_1h()
+
+    for u, s in tor_inst.items():
+        if s != "active":
+            issue("fail", f"{u} is {s}")
+    for u, s in services.items():
+        if u not in tor_inst and s != "active":
+            issue("fail" if u in ("nginx", "docker", "ssh") else "warn", f"{u} is {s}")
+    for r in rel:
+        if r["state"] != "running":
+            issue("fail", f"relay {r['name']} is {r['state']}")
+        elif r.get("health") not in (None, "healthy"):
+            issue("warn", f"relay {r['name']} health is {r['health']}")
+    if disk is not None and disk > 95:
+        issue("fail", f"disk {disk:.0f} % used")
+    elif disk is not None and disk > 85:
+        issue("warn", f"disk {disk:.0f} % used")
+    if mem_avail < mem_total * 0.05:
+        issue("fail", f"only {mem_avail} MB memory free")
+    elif mem_avail < mem_total * 0.10:
+        issue("warn", f"only {mem_avail} MB memory free")
+    if load1 > ncpu * 2:
+        issue("warn", f"load {load1} on {ncpu} cores")
+    if not time_synced:
+        issue("warn", "clock not synchronised")
+    if reboot:
+        issue("warn", "reboot required after updates")
+    if sec:
+        issue("warn", f"{sec} security update(s) pending")
+
+    rank = {"ok": 0, "warn": 1, "fail": 2}
+    level = max((i["level"] for i in issues), key=rank.get, default="ok")
+
+    rep = {
+        "report_version": 2,
+        "host_kind": "vps",
+        "ts": now,
+        "level": level,
+        "uptime_s": uptime_s,
+        "load1": load1,
+        "cpus": ncpu,
+        "mem_total_mb": mem_total,
+        "mem_avail_mb": mem_avail,
+        "disk_used_pct": disk,
+        "time_synced": time_synced,
+        "tor": {"version": tor_version, "instances": tor_inst},
+        "relays": rel,
+        "ssh": {"failed_1h": failed_1h, "invalid_user_1h": invalid_1h},
+        "updates": {"pending": pending, "security_pending": sec, "reboot_required": reboot},
+        "services": services,
+        "issues": issues,
+        "not_reported": NOT_REPORTED,
+    }
+    line = json.dumps(rep, separators=(",", ":")) + "\n"
+    tmp = OUT + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w") as f:
+        f.write(line)
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        gid = grp.getgrnam("sxmon").gr_gid
+    except KeyError:
+        gid = -1
+    os.chown(tmp, 0, gid)
+    os.chmod(tmp, 0o640)
+    os.replace(tmp, OUT)
+
+
+if __name__ == "__main__":
+    main()
