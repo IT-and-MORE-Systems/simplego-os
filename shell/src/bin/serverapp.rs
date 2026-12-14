@@ -1,11 +1,14 @@
-//! SimpleGo Server: fullscreen monitoring of the onion-only server.
+//! SimpleGo Server: fullscreen monitoring of the server (the SimpleGo VPS with the relays).
 //!
 //! The laptop asks the server once a minute through Tor with a read-only key
 //! (sentinel-server-poll) and keeps every report in a long-term SQLite history.
 //! This program only reads that data through `sentinel-server-data`, so it needs no
 //! network access and no extra libraries.
 //!
-//! Pages: Overview (verdict, reasons, key figures), History (charts over 24 h,
+//! Values the server does not report are not shown (no invented value, no false alarm);
+//! the overview names them in one line.
+//!
+//! Pages: Overview (verdict, reasons, relays, key figures), History (charts over 24 h,
 //! 7 d, 30 d or everything), Events (chronicle of everything that changed).
 //!
 //! `sentinel-server` opens the window. `SX_SRV_PAGE=history|events` and `SX_SRV_HOURS=N`
@@ -43,10 +46,24 @@ fn data(args: &[&str]) -> Vec<Vec<String>> {
     }
 }
 
+/// One relay container as the server reports it.
+#[derive(Default, Clone)]
+struct Relay {
+    name: String,
+    state: String,
+    version: String,
+    ports: String,
+    restarts: String,
+    health: String,
+}
+
 #[derive(Default, Clone)]
 struct Now {
     kv: HashMap<String, String>,
     services: Vec<(String, String)>,
+    relays: Vec<Relay>,
+    /// Fields of the old report shape this server says it cannot deliver.
+    not_reported: Vec<String>,
     issues: Vec<(String, String)>,
 }
 
@@ -57,13 +74,29 @@ impl Now {
     fn num(&self, k: &str) -> Option<f64> {
         self.get(k).parse().ok()
     }
+    /// Whether the last report carried this value at all.
+    fn has(&self, k: &str) -> bool {
+        self.kv.get(k).map(|v| !v.is_empty()).unwrap_or(false)
+    }
 }
 
 fn load_now() -> Now {
     let mut n = Now::default();
     for r in data(&["now"]) {
+        let col = |i: usize| r.get(i).cloned().unwrap_or_default();
         match r.first().map(String::as_str) {
             Some("service") if r.len() >= 3 => n.services.push((r[1].clone(), r[2].clone())),
+            Some("relay") if r.len() >= 3 => n.relays.push(Relay {
+                name: col(1),
+                state: col(2),
+                version: col(3),
+                ports: col(4),
+                restarts: col(5),
+                health: col(6),
+            }),
+            Some("not_reported") if r.len() >= 2 => {
+                n.not_reported = r[1].split(',').filter(|s| !s.is_empty()).map(str::to_string).collect()
+            }
             Some("issue") if r.len() >= 3 => n.issues.push((r[1].clone(), r[2].clone())),
             Some(k) if r.len() >= 2 => {
                 n.kv.insert(k.to_string(), r[1].clone());
@@ -163,11 +196,13 @@ fn set_class(w: &impl IsA<gtk::Widget>, class: &str) {
 // ---------------------------------------------------------------- overview
 
 struct Tile {
+    card: gtk::Box,
+    key: gtk::Label,
     value: gtk::Label,
     sub: gtk::Label,
 }
 
-fn tile(grid: &gtk::Grid, idx: i32, key: &str) -> Tile {
+fn tile(key: &str) -> Tile {
     let b = gtk::Box::new(gtk::Orientation::Vertical, 4);
     b.add_css_class("srv-tile");
     b.set_hexpand(true);
@@ -184,8 +219,7 @@ fn tile(grid: &gtk::Grid, idx: i32, key: &str) -> Tile {
     b.append(&k);
     b.append(&v);
     b.append(&s);
-    grid.attach(&b, idx % 4, idx / 4, 1, 1);
-    Tile { value: v, sub: s }
+    Tile { card: b, key: k, value: v, sub: s }
 }
 
 struct Overview {
@@ -195,15 +229,37 @@ struct Overview {
     verdict: gtk::Label,
     verdict_sub: gtk::Label,
     issues: gtk::Box,
+    relays: gtk::Box,
+    relay_rows: gtk::Box,
+    grid: gtk::Grid,
     tiles: HashMap<&'static str, Tile>,
+    missing: gtk::Label,
     summary: gtk::Label,
 }
 
+/// All tiles in display order. Only those whose values the last report carried are
+/// shown (rule: no invented value, no false alarm); the rest close up.
 const TILE_KEYS: &[&str] = &[
-    "TOR", "WEBSITE", "SSH ONION", "VANGUARDS",
-    "FIREWALL", "BLOCKED OUT 24 H", "FAILED LOGINS 24 H", "UPDATES",
-    "UPTIME", "MEMORY", "DISK", "TIME SYNC",
+    "RELAYS", "TOR", "SERVICES", "UPDATES",
+    "FAILED LOGINS", "UPTIME", "MEMORY", "DISK",
+    "TIME SYNC", "WEBSITE", "SSH ONION", "VANGUARDS",
+    "FIREWALL", "BLOCKED OUT 24 H",
 ];
+
+/// Plain-language names for the fields a server reports as not deliverable.
+fn not_reported_text(field: &str) -> &str {
+    match field {
+        "firewall" => "firewall layout",
+        "web" => "website",
+        "tor.bootstrap" => "Tor bootstrap",
+        "tor.services" => "introduction circuits",
+        "tor.guard_warnings_24h" => "guard warnings",
+        "services.vanguards" | "vanguards_warnings_24h" => "vanguards",
+        "ssh.accepted_24h" => "accepted SSH logins",
+        "ssh.failed_24h" => "failed logins over 24 h",
+        other => other,
+    }
+}
 
 fn build_overview() -> Overview {
     let page = gtk::Box::new(gtk::Orientation::Vertical, 18);
@@ -251,15 +307,32 @@ fn build_overview() -> Overview {
     let issues = gtk::Box::new(gtk::Orientation::Vertical, 8);
     page.append(&issues);
 
+    let relays = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let rk = gtk::Label::new(Some("RELAYS"));
+    rk.add_css_class("srv-tile-key");
+    rk.set_xalign(0.0);
+    relays.append(&rk);
+    let relay_rows = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    relays.append(&relay_rows);
+    relays.set_visible(false);
+    page.append(&relays);
+
     let grid = gtk::Grid::new();
     grid.set_row_spacing(12);
     grid.set_column_spacing(12);
     grid.set_column_homogeneous(true);
     let mut tiles = HashMap::new();
-    for (i, k) in TILE_KEYS.iter().enumerate() {
-        tiles.insert(*k, tile(&grid, i as i32, k));
+    for k in TILE_KEYS {
+        tiles.insert(*k, tile(k));
     }
     page.append(&grid);
+
+    let missing = gtk::Label::new(None);
+    missing.add_css_class("cd-sub");
+    missing.set_xalign(0.0);
+    missing.set_wrap(true);
+    missing.set_visible(false);
+    page.append(&missing);
 
     let summary = gtk::Label::new(None);
     summary.add_css_class("cd-sub");
@@ -272,15 +345,79 @@ fn build_overview() -> Overview {
     scroller.set_vexpand(true);
     scroller.set_hscrollbar_policy(gtk::PolicyType::Never);
     scroller.add_css_class("cd-scroll");
-    Overview { page: scroller, dot, dot_class, verdict: verdict_l, verdict_sub, issues, tiles, summary }
+    Overview { page: scroller, dot, dot_class, verdict: verdict_l, verdict_sub, issues, relays, relay_rows, grid, tiles, missing, summary }
 }
 
-fn fill_tile(o: &Overview, key: &str, value: &str, class: &str, sub: &str) {
-    if let Some(t) = o.tiles.get(key) {
+/// Fills a tile and marks it as shown. `key` replaces the tile's heading when given.
+fn fill_tile(o: &Overview, shown: &mut Vec<&'static str>, tile_key: &'static str, key: Option<&str>, value: &str, class: &str, sub: &str) {
+    if let Some(t) = o.tiles.get(tile_key) {
+        t.key.set_text(key.unwrap_or(tile_key));
         t.value.set_text(value);
         set_class(&t.value, class);
         t.sub.set_text(sub);
+        shown.push(tile_key);
     }
+}
+
+/// Puts the shown tiles into the grid in display order, four per row, without gaps.
+fn layout_tiles(o: &Overview, shown: &[&'static str]) {
+    for t in o.tiles.values() {
+        if t.card.parent().is_some() {
+            o.grid.remove(&t.card);
+        }
+    }
+    let mut i = 0;
+    for k in TILE_KEYS {
+        if shown.contains(k) {
+            if let Some(t) = o.tiles.get(k) {
+                o.grid.attach(&t.card, i % 4, i / 4, 1, 1);
+                i += 1;
+            }
+        }
+    }
+}
+
+fn fill_relays(o: &Overview, n: &Now) {
+    while let Some(c) = o.relay_rows.first_child() {
+        o.relay_rows.remove(&c);
+    }
+    for r in &n.relays {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+        row.add_css_class("srv-issue");
+        let running = r.state == "running";
+        let healthy = r.health.is_empty() || r.health == "healthy";
+        let chip = gtk::Label::new(Some(&r.state.to_uppercase()));
+        chip.add_css_class("cd-status");
+        chip.set_width_chars(8);
+        set_class(&chip, if running && healthy { "ok" } else if running { "wait" } else { "fail" });
+        let what = match r.name.as_str() {
+            "smp-server" => "SimpleX SMP relay (messages)",
+            "xftp-server" => "SimpleX XFTP relay (files)",
+            _ => "",
+        };
+        let mut parts = vec![if what.is_empty() { r.name.clone() } else { format!("{}  {what}", r.name) }];
+        if !r.version.is_empty() {
+            parts.push(r.version.clone());
+        }
+        if !r.ports.is_empty() {
+            parts.push(format!("ports {}", r.ports));
+        }
+        if !r.restarts.is_empty() {
+            parts.push(format!("{} restarts", r.restarts));
+        }
+        if !r.health.is_empty() {
+            parts.push(format!("health {}", r.health));
+        }
+        let t = gtk::Label::new(Some(&parts.join("   |   ")));
+        t.add_css_class("srv-issue-text");
+        t.set_xalign(0.0);
+        t.set_wrap(true);
+        t.set_hexpand(true);
+        row.append(&chip);
+        row.append(&t);
+        o.relay_rows.append(&row);
+    }
+    o.relays.set_visible(!n.relays.is_empty());
 }
 
 fn fill_overview(o: &Overview, n: &Now, s24: &HashMap<String, String>, s7: &HashMap<String, String>) {
@@ -312,48 +449,125 @@ fn fill_overview(o: &Overview, n: &Now, s24: &HashMap<String, String>, s7: &Hash
         o.issues.append(&row);
     }
     o.issues.set_visible(!n.issues.is_empty());
+    fill_relays(o, n);
 
+    let vps = n.get("host_kind") == "vps";
     let int = |k: &str| n.num(k).map(|v| v as i64);
-    let boot = int("bootstrap");
-    fill_tile(o, "TOR", &boot.map(|b| format!("{b} %")).unwrap_or("-".into()),
-        if boot == Some(100) { "ok" } else { "fail" },
-        &format!("Tor {}", n.get("tor_version")));
-    let http = n.get("web_http");
-    let iw = int("intro_web").unwrap_or(0);
-    fill_tile(o, "WEBSITE", if http == "200" { "ONLINE" } else if http.is_empty() { "-" } else { http },
-        if http == "200" && iw > 0 { "ok" } else { "fail" }, &format!("{iw} introduction circuits"));
-    let is = int("intro_ssh").unwrap_or(0);
-    fill_tile(o, "SSH ONION", if is > 0 { "ONLINE" } else { "OFFLINE" }, if is > 0 { "ok" } else { "fail" },
-        &format!("{is} introduction circuits, client key required"));
-    let vg = n.get("vanguards");
-    fill_tile(o, "VANGUARDS", &vg.to_uppercase(),
-        match vg { "active" => "ok", "not installed" => "", _ => "fail" },
-        if vg == "active" { "full guard-discovery protection" } else { "built-in vanguards-lite only" });
-    let fw = n.get("firewall");
-    let base = n.get("firewall_baseline");
-    fill_tile(o, "FIREWALL", &fw.to_uppercase(), if fw == "active" && base == "unchanged" { "ok" } else { "fail" },
-        &format!("only Tor may connect out, rules {base}"));
-    let drops = int("out_drops_24h").unwrap_or(0);
-    fill_tile(o, "BLOCKED OUT 24 H", &drops.to_string(), if drops == 0 { "ok" } else { "wait" },
-        "attempts to bypass Tor, dropped");
-    let failed = int("ssh_failed_24h").unwrap_or(0);
-    fill_tile(o, "FAILED LOGINS 24 H", &failed.to_string(), if failed == 0 { "ok" } else { "wait" },
-        "should stay 0 behind the onion key");
-    let sec = int("security_pending").unwrap_or(0);
-    let pend = int("updates_pending").unwrap_or(0);
-    let reboot = n.get("reboot_required") == "True";
-    fill_tile(o, "UPDATES", &if sec > 0 { format!("{sec} SECURITY") } else if pend > 0 { format!("{pend} PENDING") } else { "CURRENT".into() },
-        if sec > 0 || reboot { "wait" } else { "ok" },
-        if reboot { "reboot required" } else { "installed automatically through Tor" });
-    fill_tile(o, "UPTIME", &n.num("uptime_s").map(fmt_duration).unwrap_or("-".into()), "",
-        &format!("load {}", n.get("load1")));
-    let avail = int("mem_avail_mb").unwrap_or(0);
-    fill_tile(o, "MEMORY", &format!("{avail} MB"), if avail >= 100 { "ok" } else { "wait" },
-        &format!("free of {} MB", n.get("mem_total_mb")));
-    let disk = n.num("disk_used_pct").unwrap_or(0.0);
-    fill_tile(o, "DISK", &format!("{disk:.0} %"), if disk <= 85.0 { "ok" } else { "wait" }, "used");
-    let ts = n.get("time_synced") == "True";
-    fill_tile(o, "TIME SYNC", if ts { "SYNCED" } else { "OFF" }, if ts { "ok" } else { "wait" }, "fixed PTB time servers");
+    let mut shown: Vec<&'static str> = Vec::new();
+
+    if !n.relays.is_empty() {
+        let total = n.relays.len();
+        let running = n.relays.iter().filter(|r| r.state == "running").count();
+        let mut versions: Vec<&str> = n.relays.iter().map(|r| r.version.as_str()).filter(|v| !v.is_empty()).collect();
+        versions.dedup();
+        fill_tile(o, &mut shown, "RELAYS", None, &format!("{running} / {total} RUNNING"),
+            if running == total { "ok" } else { "fail" }, &format!("SimpleX {}", versions.join(", ")));
+    }
+
+    let tor_units: Vec<&(String, String)> = n.services.iter().filter(|(u, _)| u.starts_with("tor@")).collect();
+    if n.has("bootstrap") {
+        let boot = int("bootstrap");
+        fill_tile(o, &mut shown, "TOR", None, &boot.map(|b| format!("{b} %")).unwrap_or("-".into()),
+            if boot == Some(100) { "ok" } else { "fail" }, &format!("Tor {}", n.get("tor_version")));
+    } else if !tor_units.is_empty() {
+        let active = tor_units.iter().filter(|(_, s)| s == "active").count();
+        let names: Vec<&str> = tor_units.iter().map(|(u, _)| u.trim_start_matches("tor@")).collect();
+        fill_tile(o, &mut shown, "TOR", None, &format!("{active} / {} ACTIVE", tor_units.len()),
+            if active == tor_units.len() { "ok" } else { "fail" },
+            &format!("Tor {}: {}", n.get("tor_version"), names.join(", ")));
+    }
+
+    let other: Vec<&(String, String)> = n.services.iter().filter(|(u, _)| !u.starts_with("tor@")).collect();
+    if !other.is_empty() {
+        let down: Vec<&str> = other.iter().filter(|(_, s)| s != "active").map(|(u, _)| u.as_str()).collect();
+        let names: Vec<&str> = other.iter().map(|(u, _)| u.as_str()).collect();
+        fill_tile(o, &mut shown, "SERVICES", None, &format!("{} / {} ACTIVE", other.len() - down.len(), other.len()),
+            if down.is_empty() { "ok" } else { "fail" },
+            &if down.is_empty() { names.join(", ") } else { format!("not active: {}", down.join(", ")) });
+    }
+
+    if n.has("updates_pending") {
+        let sec = int("security_pending").unwrap_or(0);
+        let pend = int("updates_pending").unwrap_or(0);
+        let reboot = n.get("reboot_required") == "True";
+        let sub = if reboot {
+            "reboot required".to_string()
+        } else if vps {
+            format!("{sec} for security")
+        } else {
+            "installed automatically through Tor".to_string()
+        };
+        fill_tile(o, &mut shown, "UPDATES",
+            None, &if sec > 0 { format!("{sec} SECURITY") } else if pend > 0 { format!("{pend} PENDING") } else { "CURRENT".into() },
+            if sec > 0 || reboot { "wait" } else { "ok" }, &sub);
+    }
+
+    if n.has("ssh_failed_1h") {
+        // Public SSH port of the VPS: background noise from the internet, a count, no alarm.
+        let invalid = int("ssh_invalid_user_1h");
+        fill_tile(o, &mut shown, "FAILED LOGINS", Some("FAILED LOGINS 1 H"), &n.get("ssh_failed_1h").to_string(), "",
+            &match invalid { Some(i) => format!("public SSH port, {i} unknown user names"), None => "public SSH port".into() });
+    } else if n.has("ssh_failed_24h") {
+        let failed = int("ssh_failed_24h").unwrap_or(0);
+        fill_tile(o, &mut shown, "FAILED LOGINS", Some("FAILED LOGINS 24 H"), &failed.to_string(),
+            if failed == 0 { "ok" } else { "wait" }, "should stay 0 behind the onion key");
+    }
+
+    if let Some(up) = n.num("uptime_s") {
+        let load = if n.has("cpus") { format!("load {} on {} cores", n.get("load1"), n.get("cpus")) } else { format!("load {}", n.get("load1")) };
+        fill_tile(o, &mut shown, "UPTIME", None, &fmt_duration(up), "", &load);
+    }
+    if let Some(avail) = int("mem_avail_mb") {
+        fill_tile(o, &mut shown, "MEMORY", None, &format!("{avail} MB"), if avail >= 100 { "ok" } else { "wait" },
+            &format!("free of {} MB", n.get("mem_total_mb")));
+    }
+    if let Some(disk) = n.num("disk_used_pct") {
+        fill_tile(o, &mut shown, "DISK", None, &format!("{disk:.0} %"), if disk <= 85.0 { "ok" } else { "wait" }, "used");
+    }
+    if n.has("time_synced") {
+        let ts = n.get("time_synced") == "True";
+        fill_tile(o, &mut shown, "TIME SYNC", None, if ts { "SYNCED" } else { "OFF" }, if ts { "ok" } else { "wait" },
+            if vps { "system clock, as the server reports it" } else { "fixed PTB time servers" });
+    }
+    if n.has("web_http") {
+        let http = n.get("web_http");
+        let iw = int("intro_web");
+        let ok = http == "200" && iw.map(|i| i > 0).unwrap_or(true);
+        fill_tile(o, &mut shown, "WEBSITE", None, if http == "200" { "ONLINE" } else { http }, if ok { "ok" } else { "fail" },
+            &iw.map(|i| format!("{i} introduction circuits")).unwrap_or_default());
+    }
+    if let Some(is) = int("intro_ssh") {
+        fill_tile(o, &mut shown, "SSH ONION", None, if is > 0 { "ONLINE" } else { "OFFLINE" }, if is > 0 { "ok" } else { "fail" },
+            &format!("{is} introduction circuits, client key required"));
+    }
+    if n.has("vanguards") {
+        let vg = n.get("vanguards");
+        fill_tile(o, &mut shown, "VANGUARDS", None, &vg.to_uppercase(),
+            match vg { "active" => "ok", "not installed" => "", _ => "fail" },
+            if vg == "active" { "full guard-discovery protection" } else { "built-in vanguards-lite only" });
+    }
+    if n.has("firewall") {
+        let fw = n.get("firewall");
+        let base = n.get("firewall_baseline");
+        let sub = if base.is_empty() { "only Tor may connect out".to_string() } else { format!("only Tor may connect out, rules {base}") };
+        fill_tile(o, &mut shown, "FIREWALL", None, &fw.to_uppercase(),
+            if fw == "active" && base != "CHANGED" { "ok" } else { "fail" }, &sub);
+    }
+    if let Some(drops) = int("out_drops_24h") {
+        fill_tile(o, &mut shown, "BLOCKED OUT 24 H", None, &drops.to_string(), if drops == 0 { "ok" } else { "wait" },
+            "attempts to bypass Tor, dropped");
+    }
+    layout_tiles(o, &shown);
+
+    let mut missing: Vec<&str> = Vec::new();
+    for f in &n.not_reported {
+        let t = not_reported_text(f);
+        if !missing.contains(&t) {
+            missing.push(t);
+        }
+    }
+    o.missing.set_text(&format!("Not reported by this server: {}.", missing.join(", ")));
+    o.missing.set_visible(!missing.is_empty());
 
     let pct = |m: &HashMap<String, String>| m.get("availability_pct").filter(|v| !v.is_empty()).map(|v| format!("{v} %")).unwrap_or("-".into());
     let secs = |k: &str| s24.get(k).and_then(|v| v.parse::<f64>().ok()).map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or("-".into());
@@ -381,6 +595,8 @@ const CHARTS: &[ChartSpec] = &[
     ChartSpec { title: "REACHABLE THROUGH TOR", metric: "availability", unit: "%", fixed: Some((0.0, 100.0)), scale: 1.0, decimals: 1 },
     ChartSpec { title: "RESPONSE (KEPT-OPEN LINK)", metric: "latency_ms", unit: "s", fixed: None, scale: 0.001, decimals: 1 },
     ChartSpec { title: "NEW CONNECTION THROUGH TOR", metric: "fresh_ms", unit: "s", fixed: None, scale: 0.001, decimals: 1 },
+    ChartSpec { title: "RELAYS RUNNING", metric: "relays_running", unit: "", fixed: None, scale: 1.0, decimals: 0 },
+    ChartSpec { title: "FAILED LOGINS (1 H WINDOW)", metric: "ssh_failed_1h", unit: "", fixed: None, scale: 1.0, decimals: 0 },
     ChartSpec { title: "INTRODUCTION CIRCUITS (WEBSITE)", metric: "intro_web", unit: "", fixed: None, scale: 1.0, decimals: 0 },
     ChartSpec { title: "INTRODUCTION CIRCUITS (SSH)", metric: "intro_ssh", unit: "", fixed: None, scale: 1.0, decimals: 0 },
     ChartSpec { title: "BLOCKED OUTBOUND (24 H WINDOW)", metric: "out_drops_24h", unit: "", fixed: None, scale: 1.0, decimals: 0 },
@@ -393,7 +609,12 @@ const CHARTS: &[ChartSpec] = &[
     ChartSpec { title: "UPDATES PENDING", metric: "updates_pending", unit: "", fixed: None, scale: 1.0, decimals: 0 },
 ];
 
+/// Charts shown even without data ("no data yet"); the others close up when the server
+/// does not report their value.
+const ALWAYS_CHARTS: &[&str] = &["availability", "latency_ms", "fresh_ms"];
+
 struct Chart {
+    card: gtk::Box,
     spec: &'static ChartSpec,
     area: gtk::DrawingArea,
     value: gtk::Label,
@@ -496,6 +717,7 @@ fn draw_chart(cr: &cairo::Context, w: f64, h: f64, spec: &ChartSpec, pts: &Serie
 
 struct History {
     page: gtk::ScrolledWindow,
+    grid: gtk::Grid,
     charts: Vec<Chart>,
     range: Rc<RefCell<(i64, i64)>>,
     hours: Rc<Cell<u32>>,
@@ -545,13 +767,10 @@ fn build_history() -> History {
             area.set_draw_func(move |_, cr, w, h| draw_chart(cr, w as f64, h as f64, spec, &d.borrow(), *range.borrow()));
         }
         card.append(&area);
-        // Reachability spans the full width, the others sit in two columns below.
         if i == 0 {
             grid.attach(&card, 0, 0, 2, 1);
-        } else {
-            grid.attach(&card, ((i - 1) % 2) as i32, ((i - 1) / 2 + 1) as i32, 1, 1);
         }
-        charts.push(Chart { spec, area, value: v, data: d });
+        charts.push(Chart { card, spec, area, value: v, data: d });
     }
     page.append(&grid);
     let scroller = gtk::ScrolledWindow::new();
@@ -561,7 +780,7 @@ fn build_history() -> History {
     scroller.add_css_class("cd-scroll");
     // SX_SRV_HOURS selects the first range (screenshots during development).
     let first = std::env::var("SX_SRV_HOURS").ok().and_then(|h| h.parse().ok()).unwrap_or(24);
-    History { page: scroller, charts, range, hours: Rc::new(Cell::new(first)), buttons }
+    History { page: scroller, grid, charts, range, hours: Rc::new(Cell::new(first)), buttons }
 }
 
 // ---------------------------------------------------------------- events
@@ -614,6 +833,7 @@ fn fill_events(list: &gtk::Box, events: &[Event]) {
 // ---------------------------------------------------------------- window
 
 struct Ui {
+    title: gtk::Label,
     overview: Overview,
     history: History,
     events: gtk::Box,
@@ -626,6 +846,9 @@ fn reload_overview(ui: &Rc<Ui>) {
     glib::spawn_future_local(async move {
         let r = gio::spawn_blocking(|| (load_now(), load_kv(&["summary", "24"]), load_kv(&["summary", "168"]))).await;
         if let Ok((n, s24, s7)) = r {
+            if n.get("host_kind") == "vps" {
+                ui.title.set_text("SimpleGo VPS with the relays, monitored through Tor");
+            }
             fill_overview(&ui.overview, &n, &s24, &s7);
             ui.status.set_text(&format!(
                 "Checked once a minute through Tor with a read-only key.  Last report {}.",
@@ -654,10 +877,23 @@ fn reload_history(ui: &Rc<Ui>) {
                 start = since.unwrap_or(now - 86400).min(now - 3600);
             }
             *ui.history.range.borrow_mut() = (start, now);
-            for (c, s) in ui.history.charts.iter().zip(all) {
+            // Reachability spans the full width; the other charts with data sit in two
+            // columns below it, without gaps for the ones the server does not report.
+            let mut slot = 0;
+            for (i, (c, s)) in ui.history.charts.iter().zip(all).enumerate() {
                 let last = s.iter().rev().find_map(|p| p.1);
                 c.value.set_text(&last.map(|v| fmt_val(v, c.spec)).unwrap_or_default());
+                let show = ALWAYS_CHARTS.contains(&c.spec.metric) || last.is_some();
                 *c.data.borrow_mut() = s;
+                if i > 0 {
+                    if c.card.parent().is_some() {
+                        ui.history.grid.remove(&c.card);
+                    }
+                    if show {
+                        ui.history.grid.attach(&c.card, slot % 2, slot / 2 + 1, 1, 1);
+                        slot += 1;
+                    }
+                }
                 c.area.queue_draw();
             }
         }
@@ -748,7 +984,7 @@ fn build(app: &gtk::Application) {
     foot.append(&status);
     root.append(&foot);
 
-    let ui = Rc::new(Ui { overview, history, events, status, busy: Cell::new(false) });
+    let ui = Rc::new(Ui { title: title.clone(), overview, history, events, status, busy: Cell::new(false) });
 
     let nav_buttons = Rc::new(nav_buttons);
     let show_page: Rc<dyn Fn(&str)> = {

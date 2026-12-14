@@ -4,8 +4,10 @@
 //! click closes it.
 //!
 //! Content: verdict with a status light, the current warnings in plain language and
-//! four figures (reachability over 24 h, typical response time, vanguards, age of the
-//! last report). Data comes from `sentinel-server-data`, read in the background.
+//! four figures (reachability over 24 h, typical response time, relays running or, for a
+//! server that reports them, vanguards, and the age of the last report). Data comes from
+//! `sentinel-server-data`, read in the background. A value the server does not report
+//! reads "not reported".
 
 use gtk::prelude::*;
 use gtk::{gio, glib};
@@ -21,6 +23,8 @@ const HIDE_DELAY_MS: u64 = 260;
 struct Data {
     now: HashMap<String, String>,
     issues: Vec<(String, String)>,
+    /// State of each relay container the server reports.
+    relays: Vec<String>,
     summary: HashMap<String, String>,
 }
 
@@ -41,10 +45,12 @@ fn rows(args: &[&str]) -> Vec<Vec<String>> {
 fn load() -> Data {
     let mut now = HashMap::new();
     let mut issues = Vec::new();
+    let mut relays = Vec::new();
     for r in rows(&["now"]) {
         match r.first().map(String::as_str) {
             Some("issue") if r.len() >= 3 => issues.push((r[1].clone(), r[2].clone())),
-            Some("service") => {}
+            Some("relay") if r.len() >= 3 => relays.push(r[2].clone()),
+            Some("service") | Some("relay") | Some("not_reported") => {}
             Some(k) if r.len() >= 2 => {
                 now.insert(k.to_string(), r[1].clone());
             }
@@ -52,7 +58,7 @@ fn load() -> Data {
         }
     }
     let summary = rows(&["summary", "24"]).into_iter().filter(|r| r.len() >= 2).map(|r| (r[0].clone(), r[1].clone())).collect();
-    Data { now, issues, summary }
+    Data { now, issues, relays, summary }
 }
 
 fn class_of(level: &str) -> &'static str {
@@ -159,7 +165,7 @@ impl InfoPanel {
         let figs = vec![
             figure(&grid, 0, "REACHABLE 24 H"),
             figure(&grid, 1, "TYPICAL RESPONSE"),
-            figure(&grid, 2, "VANGUARDS"),
+            figure(&grid, 2, "RELAYS"),
             figure(&grid, 3, "LAST REPORT"),
         ];
         card.append(&grid);
@@ -359,13 +365,23 @@ impl InfoPanel {
 
         let avail = d.summary.get("availability_pct").filter(|v| !v.is_empty());
         let lat = d.summary.get("latency_median_ms").and_then(|v| v.parse::<f64>().ok());
-        let vg = d.now.get("vanguards").map(String::as_str).unwrap_or("-");
+        let vg = d.now.get("vanguards").map(String::as_str);
         let age = d.now.get("age_s").and_then(|v| v.parse::<i64>().ok());
+        let running = d.relays.iter().filter(|s| *s == "running").count();
+        // Third figure: relays if the server reports them, else vanguards, else nothing.
+        let (third_key, third) = if !d.relays.is_empty() {
+            ("RELAYS RUNNING", (format!("{running} / {}", d.relays.len()), if running == d.relays.len() { "ok" } else { "fail" }))
+        } else if let Some(vg) = vg {
+            ("VANGUARDS", (vg.to_uppercase(), match vg { "active" => "ok", "not installed" => "", _ => "fail" }))
+        } else {
+            ("RELAYS", ("not reported".to_string(), ""))
+        };
+        self.figs[2].1.set_text(third_key);
         let vals = [
             (avail.map(|v| format!("{v} %")).unwrap_or("-".into()),
              match avail.and_then(|v| v.parse::<f64>().ok()) { Some(v) if v >= 99.0 => "ok", Some(_) => "wait", None => "" }),
             (lat.map(|v| format!("{:.1} s", v / 1000.0)).unwrap_or("-".into()), ""),
-            (vg.to_uppercase(), match vg { "active" => "ok", "not installed" => "", _ => "fail" }),
+            third,
             (age_text(age), match age { Some(a) if a <= 300 => "", _ => "wait" }),
         ];
         for ((v, _), (txt, cls)) in self.figs.iter().zip(vals) {
