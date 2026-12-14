@@ -13,6 +13,8 @@ Every file in `rootfs/` goes to the same path on the laptop (Debian 13 with labw
 | `usr/local/bin/simplego-idle` | swayidle with the idle power off time from the settings (5, 15, 60 minutes or never) |
 | `usr/local/bin/simplego-session-apply` | At login: microphone muted, display scale, night light, keyboard and touchpad |
 | `usr/local/bin/simplego-input-apply` | Writes keyboard repeat, touchpad options and layout into labwc and reloads it |
+| `usr/local/bin/sentinel-server-poll` | Server monitoring: fetches the server's status report through Tor once a minute (kept-open SSH link) and keeps it in `~/.local/share/sentinel-server/history.db`; `--fresh` measures a new connection |
+| `usr/local/bin/sentinel-server-data` | Read-only access to that data for the shell and SimpleGo Server (`now`, `series`, `summary`, `events`) |
 | `usr/local/sbin/simplego-settings-helper` | Root actions of the settings app (brightness, camera, radios, time zone, battery action, disk and kill switch status, update check) |
 | `etc/systemd/system/simplego-radios-off.service` | Bluetooth blocked at every start |
 | `etc/modprobe.d/simplego-camera.conf` | Camera driver not loaded at boot |

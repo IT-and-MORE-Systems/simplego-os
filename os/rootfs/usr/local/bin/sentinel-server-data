@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+# SENTINEL X: read access to the server monitoring data for the shell and the server app.
+# Plain tab-separated output, so the GTK programs need no extra libraries.
+#
+#   now                 current status, one "key<TAB>value" per line, then "issue<TAB>level<TAB>text"
+#   series METRIC HOURS up to 240 points "ts<TAB>value" (bucket averages; availability in %)
+#   summary HOURS       availability %, median latency (kept-open link and new connection),
+#                       polls, events in that window
+#   events LIMIT        latest events "ts<TAB>level<TAB>kind<TAB>text"
+import json, os, sqlite3, sys, time
+
+CACHE = os.path.expanduser("~/.cache/sentinel-server")
+DB = os.path.expanduser("~/.local/share/sentinel-server/history.db")
+STALE_S = 300
+METRICS = {  # name: (expression on samples, expression on hourly)
+    "availability": ("AVG(ok) * 100.0", "SUM(ok_polls) * 100.0 / SUM(polls)"),
+    "latency_ms": ("AVG(latency_ms)", "AVG(latency_avg)"),
+    "fresh_ms": ("AVG(fresh_ms)", "AVG(fresh_avg)"),
+    "intro_web": ("MIN(intro_web)", "MIN(intro_web_min)"),
+    "intro_ssh": ("MIN(intro_ssh)", "MIN(intro_ssh_min)"),
+    "mem_avail_mb": ("MIN(mem_avail_mb)", "MIN(mem_avail_min)"),
+    "disk_used_pct": ("MAX(disk_used_pct)", "MAX(disk_max)"),
+    "load1": ("AVG(load1)", "AVG(load_avg)"),
+    "out_drops_24h": ("MAX(out_drops_24h)", "MAX(out_drops_max)"),
+    "ssh_failed_24h": ("MAX(ssh_failed_24h)", "MAX(ssh_failed_max)"),
+    "guard_warn_24h": ("MAX(guard_warn_24h)", "MAX(guard_warn_max)"),
+    "vg_warn_24h": ("MAX(vg_warn_24h)", "MAX(vg_warn_max)"),
+    "updates_pending": ("MAX(updates_pending)", "MAX(updates_max)"),
+    "security_pending": ("MAX(security_pending)", "MAX(security_max)"),
+}
+
+
+def out(*cols):
+    print("\t".join("" if c is None else str(c).replace("\t", " ").replace("\n", " ") for c in cols))
+
+
+def db():
+    if not os.path.exists(DB):
+        sys.exit(0)
+    c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+    return c
+
+
+def cmd_now():
+    now = int(time.time())
+    try:
+        last_ok = int(open(os.path.join(CACHE, "last_ok")).read())
+    except Exception:
+        last_ok = 0
+    try:
+        rep = json.load(open(os.path.join(CACHE, "status.json")))
+    except Exception:
+        rep = None
+    age = now - last_ok if last_ok else None
+    level = "unreachable" if rep is None or age is None or age > STALE_S else rep.get("level", "unknown")
+    out("level", level)
+    out("age_s", age)
+    if rep is None:
+        return
+    sv = rep.get("services", {})
+    t = rep.get("tor", {})
+    for k, v in (
+        ("uptime_s", rep.get("uptime_s")), ("load1", rep.get("load1")),
+        ("mem_total_mb", rep.get("mem_total_mb")), ("mem_avail_mb", rep.get("mem_avail_mb")),
+        ("disk_used_pct", rep.get("disk_used_pct")), ("tor_version", t.get("version")),
+        ("bootstrap", t.get("bootstrap")),
+        ("intro_web", t.get("services", {}).get("web", {}).get("intro_circuits")),
+        ("intro_ssh", t.get("services", {}).get("ssh", {}).get("intro_circuits")),
+        ("vanguards", sv.get("vanguards") if sv.get("vanguards_installed") else "not installed"),
+        ("firewall", "active" if rep.get("firewall", {}).get("output_policy_drop") else "OFF"),
+        ("firewall_baseline", "unchanged" if rep.get("firewall", {}).get("matches_baseline") else "CHANGED"),
+        ("out_drops_24h", rep.get("firewall", {}).get("out_drops_24h")),
+        ("ssh_failed_24h", rep.get("ssh", {}).get("failed_24h")),
+        ("updates_pending", rep.get("updates", {}).get("pending")),
+        ("security_pending", rep.get("updates", {}).get("security_pending")),
+        ("reboot_required", rep.get("updates", {}).get("reboot_required")),
+        ("time_synced", rep.get("time_synced")), ("web_http", rep.get("web", {}).get("http")),
+    ):
+        out(k, v)
+    for u in ("tor@default", "nginx", "nftables", "ssh", "unattended-upgrades"):
+        out("service", u, sv.get(u))
+    for i in rep.get("issues", []):
+        out("issue", i.get("level"), i.get("text"))
+
+
+def cmd_series(metric, hours):
+    if metric not in METRICS:
+        sys.exit(f"unknown metric {metric}")
+    now = int(time.time())
+    start = now - int(hours) * 3600
+    bucket = max(60, int(hours) * 3600 // 240)
+    raw, hourly = METRICS[metric]
+    c = db()
+    try:
+        rows = c.execute(f"""
+      SELECT b, v FROM (
+        SELECT (hour / {bucket}) * {bucket} AS b, {hourly} AS v FROM hourly WHERE hour >= ? GROUP BY b
+        UNION ALL
+        SELECT (ts / {bucket}) * {bucket} AS b, {raw} AS v FROM samples WHERE ts >= ? GROUP BY b)
+      ORDER BY b""", (start, start)).fetchall()
+    except sqlite3.OperationalError:  # metric not recorded by this database yet
+        rows = []
+    for bts, v in rows:
+        out(bts, "" if v is None else round(v, 2))
+
+
+def cmd_summary(hours):
+    start = int(time.time()) - int(hours) * 3600
+    c = db()
+    polls, okp = c.execute("SELECT COUNT(*), SUM(ok) FROM samples WHERE ts >= ?", (start,)).fetchone()
+    hp, hok = c.execute("SELECT SUM(polls), SUM(ok_polls) FROM hourly WHERE hour >= ?", (start,)).fetchone()
+    polls, okp = (polls or 0) + (hp or 0), (okp or 0) + (hok or 0)
+    lat = [r[0] for r in c.execute("SELECT latency_ms FROM samples WHERE ts >= ? AND ok = 1 ORDER BY latency_ms", (start,))]
+    out("polls", polls)
+    out("availability_pct", round(okp * 100.0 / polls, 2) if polls else None)
+    out("latency_median_ms", lat[len(lat) // 2] if lat else None)
+    try:
+        fr = [r[0] for r in c.execute("SELECT fresh_ms FROM samples WHERE ts >= ? AND fresh_ms IS NOT NULL ORDER BY fresh_ms", (start,))]
+    except sqlite3.OperationalError:  # database from before the cold-start measurement
+        fr = []
+    out("fresh_median_ms", fr[len(fr) // 2] if fr else None)
+    for lvl in ("fail", "warn"):
+        out(f"events_{lvl}", c.execute("SELECT COUNT(*) FROM events WHERE ts >= ? AND level = ?", (start, lvl)).fetchone()[0])
+    first = c.execute("SELECT MIN(m) FROM (SELECT MIN(ts) m FROM samples UNION ALL SELECT MIN(hour) FROM hourly)").fetchone()[0]
+    out("recording_since", first)
+
+
+def cmd_events(limit):
+    c = db()
+    for r in c.execute("SELECT ts, level, kind, text FROM events ORDER BY ts DESC, id DESC LIMIT ?", (int(limit),)):
+        out(*r)
+
+
+def run():
+    a = sys.argv[1:]
+    if a[:1] == ["now"]:
+        cmd_now()
+    elif a[:1] == ["series"] and len(a) == 3:
+        cmd_series(a[1], a[2])
+    elif a[:1] == ["summary"] and len(a) == 2:
+        cmd_summary(a[1])
+    elif a[:1] == ["events"] and len(a) == 2:
+        cmd_events(a[1])
+    else:
+        sys.exit(__doc__ or "usage: now | series METRIC HOURS | summary HOURS | events LIMIT")
+
+
+if __name__ == "__main__":
+    try:
+        run()
+    except BrokenPipeError:
+        sys.stderr.close()

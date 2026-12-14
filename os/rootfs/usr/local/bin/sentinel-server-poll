@@ -1,0 +1,272 @@
+#!/usr/bin/python3
+# SENTINEL X: fetch the server status report through the onion service (read-only
+# monitoring key), keep the latest report for the shell, and record it in the long-term
+# history database (~/.local/share/sentinel-server/history.db).
+#
+# The report travels over a kept-open SSH connection (sentinel-server-link.service), so a
+# poll takes about a second. Separately, every 10 minutes, `sentinel-server-poll --fresh`
+# (sentinel-server-fresh.timer) measures a completely new connection through Tor and adds
+# the result to the latest record (fresh_ms), so a slow cold start never delays the poll.
+#
+# Retention: one row per poll for 30 days, then condensed to one row per hour, kept
+# indefinitely. Events (unreachable, status changes, new warnings, reboots, blocked
+# connections, failed logins) are derived from consecutive reports and kept indefinitely.
+import json, os, re, select, signal, sqlite3, subprocess, sys, time
+
+CACHE = os.path.expanduser("~/.cache/sentinel-server")
+DATA = os.path.expanduser("~/.local/share/sentinel-server")
+DB = os.path.join(DATA, "history.db")
+RAW_DAYS = 30
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS samples (
+  ts INTEGER PRIMARY KEY, ok INTEGER NOT NULL, latency_ms INTEGER, level TEXT,
+  uptime_s INTEGER, load1 REAL, mem_total_mb INTEGER, mem_avail_mb INTEGER, disk_used_pct REAL,
+  bootstrap INTEGER, desc_web INTEGER, desc_ssh INTEGER, intro_web INTEGER, intro_ssh INTEGER,
+  guard_warn_24h INTEGER, vg_installed INTEGER, vg_active INTEGER, vg_warn_24h INTEGER,
+  fw_policy_drop INTEGER, fw_baseline_ok INTEGER, out_drops_24h INTEGER,
+  ssh_accepted_24h INTEGER, ssh_failed_24h INTEGER,
+  updates_pending INTEGER, security_pending INTEGER, reboot_required INTEGER,
+  web_http TEXT, time_synced INTEGER, issues TEXT);
+CREATE TABLE IF NOT EXISTS hourly (
+  hour INTEGER PRIMARY KEY, polls INTEGER, ok_polls INTEGER, latency_avg REAL, latency_max INTEGER,
+  worst_level TEXT, load_avg REAL, mem_avail_min INTEGER, disk_max REAL,
+  intro_web_min INTEGER, intro_ssh_min INTEGER, out_drops_max INTEGER, ssh_failed_max INTEGER,
+  guard_warn_max INTEGER, vg_warn_max INTEGER, updates_max INTEGER, security_max INTEGER);
+CREATE TABLE IF NOT EXISTS events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, level TEXT NOT NULL,
+  kind TEXT NOT NULL, text TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
+CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT);
+"""
+# Columns added after the first release; added to existing databases on start.
+MIGRATIONS = [("samples", "fresh_ms", "INTEGER"), ("samples", "fresh_ok", "INTEGER"), ("hourly", "fresh_avg", "REAL")]
+LEVEL_RANK = {"ok": 0, "warn": 1, "fail": 2, "unreachable": 3}
+
+
+def fetch(fresh=False, timeout=60):
+    """Report and time in ms. fresh=True bypasses the kept-open connection.
+
+    The report is a single JSON line, so reading stops at the first newline instead of
+    waiting for the end of the stream: over a multiplexed SSH connection the master keeps
+    the output pipe open after the command has finished. ssh runs in its own process group,
+    which is killed afterwards, so nothing is left behind (in Whonix `ssh` is a wrapper)."""
+    cmd = ["ssh", "-o", "ControlPath=none", "sentinel-monitor"] if fresh else ["ssh", "sentinel-monitor"]
+    t0 = time.monotonic()
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        return None, None
+    buf = b""
+    deadline = t0 + timeout
+    fd = p.stdout.fileno()
+    try:
+        while b"\n" not in buf:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            ready, _, _ = select.select([fd], [], [], left)
+            if not ready:
+                break
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            buf += chunk
+    finally:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.stdout.close()
+        p.wait()
+    ms = int((time.monotonic() - t0) * 1000)
+    line = buf.split(b"\n", 1)[0]
+    try:
+        rep = json.loads(line)
+        return (rep, ms) if isinstance(rep, dict) and "level" in rep else (None, None)
+    except ValueError:
+        return None, None
+
+
+def g(d, *path, default=None):
+    for k in path:
+        if not isinstance(d, dict) or k not in d:
+            return default
+        d = d[k]
+    return d
+
+
+def b(v):
+    return None if v is None else int(bool(v))
+
+
+def state_get(db, k, default=None):
+    r = db.execute("SELECT v FROM state WHERE k=?", (k,)).fetchone()
+    return r[0] if r else default
+
+
+def state_set(db, k, v):
+    db.execute("INSERT OR REPLACE INTO state(k, v) VALUES(?, ?)", (k, str(v)))
+
+
+def event(db, ts, level, kind, text):
+    db.execute("INSERT INTO events(ts, level, kind, text) VALUES(?,?,?,?)", (ts, level, kind, text))
+
+
+def derive_events(db, ts, rep):
+    prev_ok = state_get(db, "reachable")
+    if rep is None:
+        if prev_ok != "0":
+            event(db, ts, "fail", "reach", "server not reachable through Tor")
+            state_set(db, "down_since", ts)
+        state_set(db, "reachable", 0)
+        return
+    if prev_ok == "0":
+        since = int(state_get(db, "down_since", ts))
+        event(db, ts, "ok", "reach", f"server reachable again after {max(1, (ts - since) // 60)} min")
+    state_set(db, "reachable", 1)
+
+    prev_level = state_get(db, "level")
+    if prev_level is not None and prev_level != rep["level"]:
+        lvl = rep["level"] if LEVEL_RANK[rep["level"]] >= LEVEL_RANK.get(prev_level, 0) else "ok"
+        event(db, ts, lvl, "level", f"status changed from {prev_level} to {rep['level']}")
+    state_set(db, "level", rep["level"])
+
+    # Warnings: identified by their text without numbers, so changing counts are no news.
+    prev = json.loads(state_get(db, "issues_seen", "{}"))
+    cur = {re.sub(r"\d+(\.\d+)?", "#", i["text"]): i for i in rep.get("issues", [])}
+    for k, i in cur.items():
+        if k not in prev:
+            event(db, ts, i["level"], "issue", i["text"])
+    for k in set(prev) - set(cur):
+        event(db, ts, "ok", "resolved", "resolved: " + prev[k])
+    state_set(db, "issues_seen", json.dumps({k: i["text"] for k, i in cur.items()}))
+
+    up = g(rep, "uptime_s")
+    prev_up = state_get(db, "uptime_s")
+    if up is not None and prev_up is not None and up < int(prev_up):
+        event(db, ts, "warn", "reboot", "server restarted")
+    if up is not None:
+        state_set(db, "uptime_s", up)
+
+    for key, kind, text in (
+        (("firewall", "out_drops_24h"), "outbound", "new blocked attempt(s) to connect out: +{}"),
+        (("ssh", "failed_24h"), "login", "new failed SSH login(s): +{}"),
+    ):
+        v = g(rep, *key)
+        pv = state_get(db, kind)
+        if v is not None and pv is not None and v > int(pv):
+            event(db, ts, "warn", kind, text.format(v - int(pv)))
+        if v is not None:
+            state_set(db, kind, v)
+
+
+def migrate(db):
+    for table, col, typ in MIGRATIONS:
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+        if col not in cols:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
+
+
+def rollup(db, now):
+    if now - int(state_get(db, "last_rollup", 0)) < 3600:
+        return
+    cutoff = (now - RAW_DAYS * 86400) // 3600 * 3600
+    db.execute("""
+      INSERT OR REPLACE INTO hourly (hour, polls, ok_polls, latency_avg, latency_max, worst_level,
+        load_avg, mem_avail_min, disk_max, intro_web_min, intro_ssh_min, out_drops_max,
+        ssh_failed_max, guard_warn_max, vg_warn_max, updates_max, security_max, fresh_avg)
+      SELECT ts / 3600 * 3600, COUNT(*), SUM(ok), AVG(latency_ms), MAX(latency_ms),
+        CASE MAX(CASE level WHEN 'fail' THEN 2 WHEN 'warn' THEN 1 WHEN 'ok' THEN 0 ELSE 3 END)
+          WHEN 0 THEN 'ok' WHEN 1 THEN 'warn' WHEN 2 THEN 'fail' ELSE 'unreachable' END,
+        AVG(load1), MIN(mem_avail_mb), MAX(disk_used_pct), MIN(intro_web), MIN(intro_ssh),
+        MAX(out_drops_24h), MAX(ssh_failed_24h), MAX(guard_warn_24h), MAX(vg_warn_24h),
+        MAX(updates_pending), MAX(security_pending), AVG(fresh_ms)
+      FROM samples WHERE ts < ? GROUP BY ts / 3600""", (cutoff,))
+    db.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+    state_set(db, "last_rollup", now)
+
+
+def fresh_check():
+    """Cold-start measurement: new SSH connection through Tor, stored with the latest record."""
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    now = int(time.time())
+    rep, ms = fetch(fresh=True, timeout=120)
+    ok = 1 if rep is not None else 0
+    db = sqlite3.connect(DB, timeout=30)
+    db.executescript(SCHEMA)
+    migrate(db)
+    with db:
+        last = db.execute("SELECT MAX(ts) FROM samples").fetchone()[0]
+        if last is not None and now - last < 300:
+            db.execute("UPDATE samples SET fresh_ms = ?, fresh_ok = ? WHERE ts = ?", (ms, ok, last))
+        prev = state_get(db, "fresh_ok")
+        if ok == 0 and prev != "0":
+            event(db, now, "warn", "fresh", "a new connection through Tor failed (kept-open link still used)")
+        elif ok == 1 and prev == "0":
+            event(db, now, "ok", "fresh", "new connections through Tor work again")
+        state_set(db, "fresh_ok", ok)
+        state_set(db, "last_fresh", now)
+    db.close()
+
+
+def main():
+    if sys.argv[1:] == ["--fresh"]:
+        return fresh_check()
+    os.makedirs(CACHE, exist_ok=True)
+    os.makedirs(DATA, mode=0o700, exist_ok=True)
+    now = int(time.time())
+    rep, ms = fetch()
+    if rep is not None:
+        tmp = os.path.join(CACHE, "status.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(rep, f)
+        os.replace(tmp, os.path.join(CACHE, "status.json"))
+        with open(os.path.join(CACHE, "level.tmp"), "w") as f:
+            f.write(rep.get("level", "unknown") + "\n")
+        os.replace(os.path.join(CACHE, "level.tmp"), os.path.join(CACHE, "level"))
+        open(os.path.join(CACHE, "last_ok"), "w").write(f"{now}\n")
+    else:
+        open(os.path.join(CACHE, "last_fail"), "w").write(f"{now}\n")
+
+    db = sqlite3.connect(DB, timeout=30)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    migrate(db)
+    os.chmod(DB, 0o600)
+    fresh_ms = fresh_ok = None  # filled in later by the separate cold-start check
+    with db:
+        if rep is None:
+            db.execute("INSERT OR REPLACE INTO samples(ts, ok, level, fresh_ms, fresh_ok) VALUES(?, 0, 'unreachable', ?, ?)",
+                       (now, fresh_ms, fresh_ok))
+        else:
+            sv = rep.get("services", {})
+            db.execute("""INSERT OR REPLACE INTO samples (ts, ok, latency_ms, level,
+              uptime_s, load1, mem_total_mb, mem_avail_mb, disk_used_pct,
+              bootstrap, desc_web, desc_ssh, intro_web, intro_ssh,
+              guard_warn_24h, vg_installed, vg_active, vg_warn_24h,
+              fw_policy_drop, fw_baseline_ok, out_drops_24h, ssh_accepted_24h, ssh_failed_24h,
+              updates_pending, security_pending, reboot_required, web_http, time_synced, issues,
+              fresh_ms, fresh_ok) VALUES
+              (?,1,?,?, ?,?,?,?,?, ?,?,?,?,?, ?,?,?,?, ?,?,?, ?,?, ?,?,?, ?,?,?, ?,?)""", (
+                now, ms, rep.get("level"),
+                g(rep, "uptime_s"), g(rep, "load1"), g(rep, "mem_total_mb"), g(rep, "mem_avail_mb"), g(rep, "disk_used_pct"),
+                g(rep, "tor", "bootstrap"),
+                b(g(rep, "tor", "services", "web", "descriptor")), b(g(rep, "tor", "services", "ssh", "descriptor")),
+                g(rep, "tor", "services", "web", "intro_circuits"), g(rep, "tor", "services", "ssh", "intro_circuits"),
+                g(rep, "tor", "guard_warnings_24h"), b(sv.get("vanguards_installed")),
+                int(sv.get("vanguards") == "active"), g(rep, "vanguards_warnings_24h"),
+                b(g(rep, "firewall", "output_policy_drop")), b(g(rep, "firewall", "matches_baseline")),
+                g(rep, "firewall", "out_drops_24h"),
+                g(rep, "ssh", "accepted_24h"), g(rep, "ssh", "failed_24h"),
+                g(rep, "updates", "pending"), g(rep, "updates", "security_pending"), b(g(rep, "updates", "reboot_required")),
+                g(rep, "web", "http"), b(rep.get("time_synced")),
+                json.dumps(rep.get("issues", [])), fresh_ms, fresh_ok))
+        derive_events(db, now, rep)
+        rollup(db, now)
+    db.close()
+
+
+if __name__ == "__main__":
+    main()
